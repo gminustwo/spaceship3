@@ -2962,7 +2962,8 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     // (the ultrawide edge stretch reads rscale[0].x in the vertex epilogue: x_mode bit 1)
     if (c->uses_rscale || (stage == STAGE_VERTEX && key && (key->x_mode & 2))) {
         sp(&s, "layout(std140, set = %d, binding = 18) uniform RScale { vec4 rscale[%d]; };\n", set,
-           key && (key->x_mode & 1) ? 66 : 65);  // ([65]: mirror mode's render target width)
+           key && ((key->x_mode & 1) || (stage == STAGE_FRAGMENT && ((key->x_mode >> 3) & 7))) ? 66 : 65);
+        // ([65]: mirror mode's render target width; .y the alpha test's reference)
         info->uses_rscale = true;
         // rscale[0]: the run's x and y, the runs a side (exec.c dispatch_compute). Drawn smaller than the game's size,
         // the texel read is the one this pixel's result goes to (SUST): read by its middle, the lighting put a pixel's
@@ -3147,6 +3148,15 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                 }
                 r++;
             }
+        }
+        // NVN's alpha test (nvnColorStateSetAlphaTest; ShaderKey.x_mode bits 3-5): Maxwell compares target 0's alpha
+        // with the reference (nvnCommandBufferSetAlphaRef, rscale[65].y) and drops the fragment where it fails - the
+        // cut-out leaves of grass and plants (Pikmin 3 Deluxe: drawn as whole cards, red where they should be empty)
+        int afunc = key ? (key->x_mode >> 3) & 7 : 0;
+        if (afunc && (c->omap_target & 8) && !(key->rt_kind[0])) {
+            static const char *const cmp[8] = {"", "", "<", "==", "<=", ">", "!=", ">="};
+            if (afunc == 1) sp(&s, "  discard;\n");
+            else sp(&s, "  if (!(c0[3] %s rscale[65][1])) discard;\n", cmp[afunc]);
         }
         static int scrub = -1;  // (debug) LARECOMP_NAN_SCRUB: NaN / inf colour outputs written as 0
         if (scrub < 0) scrub = getenv("LARECOMP_NAN_SCRUB") != NULL;
@@ -3565,6 +3575,8 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
     if (stage == STAGE_FRAGMENT) {
         c->omap_target = *(const uint32_t *)(sph + 0x48);
         c->omap_depth = (*(const uint32_t *)(sph + 0x4C) >> 1) & 1;
+        // NVN's alpha test (ShaderKey.x_mode bits 3-5): on target 0's alpha, its reference in rscale[65].y (glsl_finish)
+        if (key && ((key->x_mode >> 3) & 7) && (c->omap_target & 8)) c->uses_rscale = true, info->uses_discard = true;
         // ImapGenericVector (SPH 0x18 + attribute, 2 bits a component: 0 unused, 1 constant, 2 perspective, 3 screen
         // linear). A screen-linear input is interpolated without perspective, and IPA's "pass" gives it as it is
         // (not attr/w). Glass that passes its screen position that way, already divided by w in the vertex shader, was

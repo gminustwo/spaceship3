@@ -733,6 +733,10 @@ static void test_push(uint64_t frame, unsigned long start, unsigned long len, co
         if (frame == start || frame == start + len) push_key(SDL_GetScancodeFromName(arg), SDL_KMOD_NONE, frame == start);
         return;
     }
+    if (!strcmp(dev, "quit")) {  // the window closed (its close button, Quit to Desktop): <frame>:quit:now
+        if (frame == start) e.type = SDL_EVENT_QUIT, SDL_PushEvent(&e);
+        return;
+    }
     if (!strcmp(dev, "point") || !strcmp(dev, "click")) {  // the pointer to x/y (fractions of the window), a left click
         float fx = 0, fy = 0;
         int n = 0, ww = 0, wh = 0;
@@ -815,7 +819,7 @@ static void host_test_frame(uint64_t frame) {
             char dev[8] = "", name[400] = "";
             if (sscanf(tok, "%lu:%7[a-z]:%399[^:]:%lu", &start, dev, name, &len) < 3) continue;
             if (!strcmp(dev, "type") || !strcmp(dev, "sdlpad") || !strcmp(dev, "sdlkey") || !strcmp(dev, "shot") ||
-                !strcmp(dev, "point") || !strcmp(dev, "click") || !strcmp(dev, "mbutton")) {
+                !strcmp(dev, "point") || !strcmp(dev, "click") || !strcmp(dev, "mbutton") || !strcmp(dev, "quit")) {
                 test_push(frame, start, len, dev, name);
                 continue;
             }

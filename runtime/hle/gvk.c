@@ -418,7 +418,27 @@ HLE_FUNC("vkCreateShaderModule", gvk_create_shader_module) {
         FILE *f = fopen(path, "wb");
         if (f) fwrite(ci->pCode, 1, ci->codeSize, f), fclose(f);
     }
-    VkResult r = vkCreateShaderModule(g_vk.dev, ci, NULL, ARG(VkShaderModule *, 3));
+    // the per-vertex matrix arrays marked NonUniform, as AMD's and Intel's GPUs need (gvk_spirv.c)
+    extern uint32_t *gvk_spirv_nonuniform(const uint32_t *code, size_t words, size_t *out_words);
+    static int nonuniform = -1;
+    if (nonuniform < 0) nonuniform = g_vk.ubo_nonuniform && !(ENV("LARECOMP_GVK_NONUNIFORM") && !strcmp(ENV("LARECOMP_GVK_NONUNIFORM"), "0"));
+    size_t nw = 0;
+    uint32_t *fixed = nonuniform ? gvk_spirv_nonuniform(ci->pCode, ci->codeSize / 4, &nw) : NULL;
+    VkShaderModuleCreateInfo own = *ci;
+    if (fixed) {
+        own.pCode = fixed, own.codeSize = nw * 4;
+        static _Atomic int nfixed;
+        int m = ++nfixed;
+        if (m == 1 || m % 100 == 0) LOG("[gvk] shaders with matrices picked per vertex, marked NonUniform: %d\n", m);
+        if (dir) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/shader_%04d_nonuniform.spv", dir, k);
+            FILE *f = fopen(path, "wb");
+            if (f) fwrite(own.pCode, 1, own.codeSize, f), fclose(f);
+        }
+    }
+    VkResult r = vkCreateShaderModule(g_vk.dev, &own, NULL, ARG(VkShaderModule *, 3));
+    free(fixed);
     if (!r) obj_made(O_SHADER, *ARG(uint64_t *, 3));
     if (!r && k >= 0) g_dumped[k % 8192] = *ARG(uint64_t *, 3);
     RET(r);

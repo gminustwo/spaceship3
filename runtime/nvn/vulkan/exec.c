@@ -259,8 +259,10 @@ static void cq_resolve(int i) {  // (cq_lock held) submission slot i is done: it
         if (log < 0) log = getenv("LARECOMP_LOG_COUNTER") != NULL;
         for (uint32_t k = 0; k < q->n; k++) {
             uint64_t gpu = ns_to_gpu_ticks((uint64_t)((int64_t)((double)t[k] * per) + cq_offset));
-            if (log) LOG("[counter] seq %llu #%u at %llx host %.3f gpu %.3f ms\n", (unsigned long long)q->seq, k,
-                         (unsigned long long)(uintptr_t)q->out[k], q->out[k][1] * 625.0 / 384 / 1e6, gpu * 625.0 / 384 / 1e6);
+            extern uint64_t renderer_present_count(void);
+            if (log) LOG("[counter] frame %llu seq %llu #%u at %llx host %.3f gpu %.3f ms\n", (unsigned long long)renderer_present_count(),
+                         (unsigned long long)q->seq, k, (unsigned long long)(uintptr_t)q->out[k], q->out[k][1] * 625.0 / 384 / 1e6,
+                         gpu * 625.0 / 384 / 1e6);
             q->out[k][1] = pace_end_counter(k ? q->out[k - 1] : NULL, q->out[k], gpu);
         }
         stat_counters_gpu += q->n;
@@ -1120,6 +1122,7 @@ static struct {
     float poly_offset[3];
     bool depth_bounds_on;  // nvnCommandBufferSetDepthBounds: the test, and its range of stored depths
     float depth_bounds[2];
+    float alpha_ref;  // nvnCommandBufferSetAlphaRef: the alpha test's reference (rscale[65].y, translate.c glsl_finish)
     uint32_t attrib[16];
     int nattrib;
     uint32_t stream[16][2];
@@ -3930,6 +3933,7 @@ static void resolve_feedback(Prog *pr) {
 }
 
 // ================================================================== resource binding
+bool g_trace_draw;  // (LARECOMP_TRACE_DRAW: this draw is traced)
 static VkDescriptorBufferInfo ubo_span(VkSpan s, uint64_t size) {
     uint64_t max = g_vk.props.limits.maxUniformBufferRange;
     return (VkDescriptorBufferInfo){s.buf, s.off, size > max ? max : size};
@@ -5172,6 +5176,21 @@ static void texture_info_elem(int stage, const ShaderTexture *st_, uint32_t elem
         }
     }
     if (h && st.spool && tsc < (uint32_t)st.spool->count) smp = vk_sampler(&((NvnSamplerDesc *)st.spool->entries)[tsc]);
+    {   // (debug, LARECOMP_TRACE_DRAW's draws) the descriptor each texture slot gets ("[tdesc]")
+        extern bool g_trace_draw;
+        if (g_trace_draw) {
+            NvnTexEntry *e = h && st.tpool && tic < (uint32_t)st.tpool->count ? &((NvnTexEntry *)st.tpool->entries)[tic] : NULL;
+            TexBackend *tb = e && e->tex ? (TexBackend *)e->tex->backend : NULL;
+            const NvnSamplerDesc *sd = h && st.spool && tsc < (uint32_t)st.spool->count ? &((NvnSamplerDesc *)st.spool->entries)[tsc] : NULL;
+            LOG("[tdesc] frame %llu stage %d slot %u handle %llx tic %u tsc %u tex %p img %p view %p%s sampler %p | filter %u/%u wrap %u %u %u "
+                "lod %.2f..%.2f bias %.2f cmp %u/%u red %u aniso %.1f\n",
+                (unsigned long long)renderer_present_count(), stage, (unsigned)st_->handle_offset, (unsigned long long)h, tic, tsc,
+                e ? (void *)e->tex : NULL, tb ? (void *)tb->image : NULL, (void *)view, view ? "" : " (none: dummy)", (void *)smp,
+                sd ? sd->min_filter : 0, sd ? sd->mag_filter : 0, sd ? sd->wrap[0] : 0, sd ? sd->wrap[1] : 0, sd ? sd->wrap[2] : 0,
+                sd ? sd->lod_min : 0, sd ? sd->lod_max : 0, sd ? sd->lod_bias : 0, sd ? sd->compare_mode : 0, sd ? sd->compare_func : 0,
+                sd ? sd->reduction : 0, sd ? sd->max_aniso : 0);
+        }
+    }
     if (!view) view = vk_dummy_view(st_->type);
     if (!smp) smp = vk_default_sampler(true);
     *out = (VkDescriptorImageInfo){smp, view, VK_IMAGE_LAYOUT_GENERAL};
@@ -5230,7 +5249,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     float rs[66][4] = {{1, 1, 0, 0}};  // ([65]: mirror mode)
     if (rscale_row0) memcpy(rs[0], rscale_row0, 16);
     for (int k = 0; k < 8; k++) rs[40 + k][0] = rs[40 + k][1] = 1;  // (storage images' scales: set below)
-    rs[65][0] = g_mirror_w;
+    rs[65][0] = g_mirror_w, rs[65][1] = st.alpha_ref;  // ([65].y: NVN's alpha test reference)
     // (the patched tonemapper: hdr.c hdr_patch_tonemap)
     rs[64][1] = vk_hdr_scene_gain(), rs[64][2] = vk_hdr_shoulder(), rs[64][3] = vk_hdr_wide();
     for (int i = 0; i < p->nbinds; i++) {
@@ -6629,6 +6648,130 @@ static void draw(CmdRec *r, bool indexed) {
     PROF_ADD(prof_draw);
 }
 static uint64_t prof_tp_;
+// (debug) LARECOMP_PROBE=<fs hash>:<from>-<to>: in those frames (presented), before each draw of that fragment shader,
+// three texels (x in the middle; y at 0.5, 0.85, 0.15) of each texture either stage reads, copied out by the GPU (no
+// wait) - build/probe.txt once the frames are done: frame, draw, stage, slot, size, Vulkan format, the texels' bytes.
+// LARECOMP_PROBE_FULL=1: whole level-0 images instead (build/probe_<frame>_<draw>_<stage>_<slot>.bin, listed in
+// probe.txt); LARECOMP_PROBE_RT=1: the draw's color target 0 instead of its textures (slot -1) - the picture as the draw
+// before left it. (How the depth of field's dropped frames were traced to the composite's sampler: objects.c smp_intern.)
+#define PROBE_MAX 8192
+static struct { uint64_t frame; int draw, stage, slot; uint32_t w, h, fmt; uint64_t off, bytes; } probe_rec[PROBE_MAX];
+static int probe_n;
+static uint64_t probe_used;  // (LARECOMP_PROBE_FULL=1: whole level-0 images, written as build/probe_<frame>_<slot>.bin)
+static uint32_t probe_texel(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_UNORM: return 1;
+    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R8G8_UNORM: return 2;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return 8;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
+    default: return 4;
+    }
+}
+static void probe_draw(const Prog *pr) {
+    static uint64_t hash;
+    static long from = -1, to;
+    static VkBuffer buf;
+    static VmaAllocation mem;
+    static uint8_t *ptr;
+    static bool written;
+    static uint64_t last_frame = ~0ull;
+    static int draw_in_frame;
+    if (from < 0) {
+        const char *e = getenv("LARECOMP_PROBE");
+        from = 0, to = -1;
+        if (e) {
+            hash = strtoull(e, (char **)&e, 16);
+            if (*e == ':') from = strtol(e + 1, (char **)&e, 10), to = *e == '-' ? strtol(e + 1, NULL, 10) : from;
+        }
+    }
+    if (to < from || written) return;
+    uint64_t f = renderer_present_count();
+    if ((long)f > to + 3) {  // (done: the copies' submissions long finished)
+        written = true;
+        vk_queue_lock();
+        vkDeviceWaitIdle(g_vk.dev);
+        vk_queue_unlock();
+        vmaInvalidateAllocation(g_vk.vma, mem, 0, VK_WHOLE_SIZE);
+        if (getenv("LARECOMP_PROBE_FULL")) {
+            FILE *o = fopen("build/probe.txt", "w");
+            for (int i = 0; i < probe_n; i++) {
+                char path[96];
+                snprintf(path, sizeof path, "build/probe_%llu_%d_%d_%d.bin", (unsigned long long)probe_rec[i].frame, probe_rec[i].draw,
+                         probe_rec[i].stage, probe_rec[i].slot);
+                FILE *b = fopen(path, "wb");
+                if (b) fwrite(ptr + probe_rec[i].off, 1, probe_rec[i].bytes, b), fclose(b);
+                if (o) fprintf(o, "%llu %d %d %d %ux%u %u %s\n", (unsigned long long)probe_rec[i].frame, probe_rec[i].draw,
+                               probe_rec[i].stage, probe_rec[i].slot, probe_rec[i].w, probe_rec[i].h, probe_rec[i].fmt, path);
+            }
+            if (o) fclose(o);
+            LOG("[probe] %d images written (build/probe.txt)\n", probe_n);
+            return;
+        }
+        FILE *o = fopen("build/probe.txt", "w");
+        for (int i = 0; o && i < probe_n; i++) {
+            fprintf(o, "%llu %d %d %d %ux%u %u", (unsigned long long)probe_rec[i].frame, probe_rec[i].draw, probe_rec[i].stage,
+                    probe_rec[i].slot, probe_rec[i].w, probe_rec[i].h, probe_rec[i].fmt);
+            for (int k = 0; k < 3; k++) {
+                fprintf(o, " ");
+                for (int j = 0; j < 16; j++) fprintf(o, "%02x", ptr[((size_t)i * 3 + k) * 16 + j]);
+            }
+            fprintf(o, "\n");
+        }
+        if (o) fclose(o);
+        LOG("[probe] %d records written to build/probe.txt\n", probe_n);
+        return;
+    }
+    if (g_cur_fs_hash != hash || (long)f < from) return;
+    if (f != last_frame) last_frame = f, draw_in_frame = 0;
+    int draw = draw_in_frame++;
+    const bool full = getenv("LARECOMP_PROBE_FULL") != NULL;
+    const VkDeviceSize cap = full ? (VkDeviceSize)512 << 20 : (VkDeviceSize)PROBE_MAX * 3 * 16;
+    if (!buf) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = cap,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &buf, &mem, &info) != VK_SUCCESS) { written = true; return; }
+        ptr = info.pMappedData;
+    }
+    ShaderInfo *infos[2] = {pr->vi, pr->fi};
+    bool begun = false;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    const bool rt_mode = getenv("LARECOMP_PROBE_RT") != NULL;  // (the draw's color target 0 instead: slot -1)
+    for (int sg = rt_mode ? 1 : 0; sg < 2; sg++)
+        for (int i = rt_mode ? -1 : 0; probe_n < PROBE_MAX && (rt_mode ? i < 0 : infos[sg] && i < infos[sg]->ntex); i++) {
+            NvnTexture *t = rt_mode ? (st.rt.ncolor ? st.rt.color[0] : NULL) : shader_texture_object(sg, &infos[sg]->tex[i]);
+            if (!t) continue;
+            TexBackend *b = vk_tex(t, false);
+            if (!b || !b->image || (b->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) continue;
+            if (!begun) { vk_end_pass(); cb = vk_cmd(); vk_full_barrier(cb); begun = true; }
+            uint64_t bytes = (uint64_t)b->width * b->height * probe_texel(b->format);
+            if (full && probe_used + bytes > cap) continue;
+            int n = probe_n++;
+            probe_rec[n].frame = f, probe_rec[n].draw = draw, probe_rec[n].stage = sg, probe_rec[n].slot = i;
+            probe_rec[n].w = b->width, probe_rec[n].h = b->height, probe_rec[n].fmt = (uint32_t)b->format;
+            if (full) {
+                probe_rec[n].off = probe_used, probe_rec[n].bytes = bytes;
+                VkBufferImageCopy c = {.bufferOffset = probe_used, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                       .imageExtent = {b->width, b->height, 1}};
+                vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &c);
+                probe_used = (probe_used + bytes + 255) & ~255ull;
+                continue;
+            }
+            static const float ys[3] = {0.5f, 0.85f, 0.15f};
+            for (int k = 0; k < 3; k++) {
+                VkBufferImageCopy c = {.bufferOffset = ((VkDeviceSize)n * 3 + k) * 16,
+                                       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                       .imageOffset = {(int32_t)(b->width / 2), (int32_t)(b->height * ys[k]), 0},
+                                       .imageExtent = {1, 1, 1}};
+                if (c.imageOffset.y >= (int32_t)b->height) c.imageOffset.y = (int32_t)b->height - 1;
+                vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &c);
+            }
+        }
+    if (begun) { vk_full_barrier(cb); st.rt_dirty = true; }
+}
+
 static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) SKIP(SKIP_NOPROG);
@@ -6642,6 +6785,15 @@ static void draw_(CmdRec *r, bool indexed) {
     // Ryujinx reads it), declared at location 0 index 1 then - without it Metal refused the pipeline, and the second
     // colour was undefined elsewhere
     if ((st.color_state[0] & 1) && blend_dual(st.blend[0])) fkey.rt_kind[1] = RT_KIND_DUAL;
+    // NVN's alpha test (nvnColorStateSetAlphaTest: 1 never .. 7 greater-or-equal, 8 always): done in the fragment
+    // shader, which Vulkan has no fixed function for (ShaderKey.x_mode bits 3-5; the reference: stage_set rscale[65].y)
+    static int no_atest = -1;  // (test) LARECOMP_NO_ALPHA_TEST=1: not done (as before e577c54)
+    if (no_atest < 0) no_atest = getenv("LARECOMP_NO_ALPHA_TEST") != NULL;
+    if (!no_atest && st.color_state[2] >= 1 && st.color_state[2] <= 7) {
+        fkey.x_mode |= (uint8_t)(st.color_state[2] << 3);
+        static int said;
+        if (!said++) LOG("[nvn] alpha test first used: function %u, reference %.4f\n", st.color_state[2], st.alpha_ref);
+    }
     VkPrimitiveTopology topo0;
     uint8_t cls0;
     topology((uint32_t)r->x[0], &topo0, &cls0);
@@ -6703,6 +6855,85 @@ static void draw_(CmdRec *r, bool indexed) {
         for (int i = 0; i < nskipn; i++) if (r->x[2] == skipn[i]) SKIP(SKIP_LIST);
         if (g_debug_frame && getenv("LARECOMP_LOG_FSHASH")) LOG("[fshash] fs=%llx hash %016llx\n", (unsigned long long)fs, (unsigned long long)last_hash);
         g_cur_fs_hash = last_hash, g_cur_fs_addr = fs;
+    }
+    {   // (debug) LARECOMP_FS_PRESENCE=<hash>,...: the frames (presented) in which none of these fragment shaders drew
+        static uint64_t want[8];
+        static int nwant = -1;
+        static uint64_t frame = ~0ull, seen_mask, missing;
+        if (nwant < 0) {
+            nwant = 0;
+            for (const char *p = getenv("LARECOMP_FS_PRESENCE"); p && *p && nwant < 8;) {
+                want[nwant++] = strtoull(p, (char **)&p, 16);
+                while (*p == ',') p++;
+            }
+        }
+        if (nwant) {
+            uint64_t f = renderer_present_count();
+            if (f != frame) {
+                if (frame != ~0ull && seen_mask != (1ull << nwant) - 1 && seen_mask) {  // (a 3D frame missing some)
+                    missing++;
+                    LOG("[fspresence] frame %llu: drew %#llx of %#llx (%llu such frames)\n", (unsigned long long)frame,
+                        (unsigned long long)seen_mask, (unsigned long long)((1ull << nwant) - 1), (unsigned long long)missing);
+                }
+                frame = f, seen_mask = 0;
+            }
+            for (int i = 0; i < nwant; i++) if (g_cur_fs_hash == want[i]) seen_mask |= 1ull << i;
+        }
+    }
+    {   // (debug) LARECOMP_FS_FRAMES=<from>-<to>: in those frames (presented), the fragment shaders drawn with each one's
+        // draw count and a checksum of its draws' constant buffers, a line a frame ("[fsframes]")
+        static long from = -1, to;
+        if (from < 0) {
+            const char *e = getenv("LARECOMP_FS_FRAMES");
+            from = 0, to = -1;
+            if (e) from = strtol(e, (char **)&e, 10), to = *e == '-' ? strtol(e + 1, NULL, 10) : from;
+        }
+        static uint64_t frame = ~0ull, hs[256], sums[256];
+        static uint32_t cnt[256];
+        static int nh;
+        uint64_t f = renderer_present_count();
+        if (to >= from && f != frame) {
+            if (frame != ~0ull && nh) {
+                char line[256 * 40];
+                int l = 0;
+                for (int i = 0; i < nh && l < (int)sizeof line - 48; i++)
+                    l += snprintf(line + l, sizeof line - l, " %016llx:%u:%08llx", (unsigned long long)hs[i], cnt[i],
+                                  (unsigned long long)(sums[i] & 0xffffffffull));
+                LOG("[fsframes] frame %llu, %d shaders:%s\n", (unsigned long long)frame, nh, line);
+            }
+            frame = f, nh = 0;
+        }
+        if (to >= from && (long)f >= from && (long)f <= to) {
+            int i = 0;
+            while (i < nh && hs[i] != g_cur_fs_hash) i++;
+            if (i == nh && nh < 256) hs[nh] = g_cur_fs_hash, cnt[nh] = 0, sums[nh] = 0, nh++;
+            if (i < 256) {
+                cnt[i]++;
+                uint64_t h = sums[i];
+                for (int k = 0; k < 36; k++) {  // (the vertex and fragment stages' constant buffers as bound now: guest memory)
+                    Range rg = st.ubuf[k < 18 ? 4 : 0][k % 18];
+                    if (!rg.addr || !rg.size) continue;
+                    const uint8_t *b = (const uint8_t *)(uintptr_t)rg.addr;
+                    uint64_t n = rg.size > 0x1000 ? 0x1000 : rg.size;
+                    for (uint64_t j = 0; j < n; j++) h = (h ^ b[j]) * 0x100000001B3ull;
+                }
+                sums[i] = h;
+            }
+        }
+    }
+    probe_draw(pr);
+    {   // (debug) LARECOMP_TRACE_DRAW=<fs hash>:<from>-<to>: that shader's draws in those frames (presented): each texture
+        // slot's descriptor ("[tdesc]": the pool entries, the image, view and sampler they came to) and the draw as recorded
+        // ("[tdraw]": pipeline, viewport, scissor, counts, target)
+        static uint64_t th;
+        static long from = -1, to;
+        if (from < 0) {
+            const char *e = getenv("LARECOMP_TRACE_DRAW");
+            from = 0, to = -1;
+            if (e) { th = strtoull(e, (char **)&e, 16); if (*e == ':') from = strtol(e + 1, (char **)&e, 10), to = *e == '-' ? strtol(e + 1, NULL, 10) : from; }
+        }
+        long f = (long)renderer_present_count();
+        g_trace_draw = to >= from && f >= from && f <= to && g_cur_fs_hash == th;
     }
     if (copy_instead_of_stretch(pr, g_cur_fs_hash)) return;
     if (g_debug_frame) debug_draw(pr, r, indexed);
@@ -7397,6 +7628,19 @@ static void draw_(CmdRec *r, bool indexed) {
         vp_ox = ox, vp_menu_side = 0, vp_menu_clip = false;
     }
     crash_at.busy = 0;
+    if (g_trace_draw) {  // (LARECOMP_TRACE_DRAW: the draw as recorded)
+        g_trace_draw = false;
+        {
+            long f = (long)renderer_present_count();
+            TexBackend *tb = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->backend : NULL;
+            LOG("[tdraw] frame %ld seq %llu cb %p pass %d pipe %p vp %.0f %.0f %.0f %.0f z %.2f %.2f sc %d %d %u %u count %u inst %u "
+                "first %u idx %d target %p img %p %ux%u chmask %08x blend %d ds %d%d%d discard %d\n", f, (unsigned long long)vk_pending_seq(),
+                (void *)cb, (int)in_pass, (void *)ss.pipe, ss.vp.x, ss.vp.y, ss.vp.width, ss.vp.height, ss.vp.minDepth, ss.vp.maxDepth,
+                ss.sc.offset.x, ss.sc.offset.y, ss.sc.extent.width, ss.sc.extent.height, count, inst, first, (int)use_index,
+                (void *)(st.rt.ncolor ? st.rt.color[0] : NULL), tb ? (void *)tb->image : NULL, tb ? tb->width : 0, tb ? tb->height : 0,
+                st.channel_mask, (int)st.blend[0][0], (int)st.ds[0], (int)st.ds[1], (int)st.ds[2], (int)st.raster_discard);
+        }
+    }
     stat_draws++;
     cum_draws++;
     pixel_after_draw();
@@ -8795,6 +9039,12 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_SET_POLYGON_OFFSET: memcpy(st.poly_offset, r->f, sizeof st.poly_offset); break;
+        case CMD_SET_ALPHA_REF: {
+            st.alpha_ref = r->f[0];
+            static int said;
+            if (!said++) LOG("[nvn] alpha test reference first set: %.4f\n", r->f[0]);
+            break;
+        }
         case CMD_SET_DEPTH_BOUNDS: {  // (enable, min, max)
             st.depth_bounds_on = r->x[0] != 0;
             st.depth_bounds[0] = r->f[0], st.depth_bounds[1] = r->f[1];

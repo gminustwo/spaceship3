@@ -57,6 +57,8 @@ typedef struct {
     bool output_layer;  // vertex shaders may write gl_Layer (shaderOutputLayer)
     bool tex_nonuniform;  // sampler arrays indexed per pixel (shaderSampledImageArrayNonUniformIndexing: the translator's
                           // bindless texture arrays; without it those programs are left out)
+    bool ubo_nonuniform;  // uniform buffer arrays indexed per vertex (shaderUniformBufferArrayNonUniformIndexing: Pikmin
+                          // 1 and 2's matrices, runtime/hle/gvk_spirv.c)
     bool occlusion_precise;  // occlusion queries count samples (occlusionQueryPrecise), not just any-passed
     bool geometry;  // geometry shaders (geometryShader): programs with one are translated with it (else exec.c gs_emul)
     bool logic_op;  // logical operations in color blending (logicOp): the game's ColorState logic op (exec.c)

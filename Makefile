@@ -384,6 +384,10 @@ DIST     := build/dist/$(PKGFILE)
 WIN_B    := build/win-release$(if $(filter-out 0,$(PKGNUM)),-pkg$(PKGNUM))
 deps-windows:
 	tools/build_deps_windows.sh
+# The playtest copy's program (private/playtest/Spaceship: all three games, as the development build) without a
+# console window when started from Steam: build/play/spaceship.exe (RELEASE=1: the Windows subsystem; MSYS2's DLLs)
+play:
+	$(MAKE) B=build/play RELEASE=1 build/play/$(EXENAME).exe
 dist:
 	@[ "$(PKGNUM)" != 0 ] || { echo "make dist PACKAGE=12 (Spaceship: Pikmin 1 and 2) or PACKAGE=3 (Spaceship 3: Pikmin 3 Deluxe)"; exit 1; }
 	@[ -f build/deps-win/lib/libavcodec.dll.a ] || { echo "make deps-windows first (LGPL FFmpeg)"; exit 1; }
@@ -448,4 +452,4 @@ appimages:
 	PACKAGE=$(APPIMAGE_PKG) tools/linux/appimage.sh x86_64
 	PACKAGE=$(APPIMAGE_PKG) tools/linux/appimage.sh aarch64
 
-.PHONY: dmg all games gen-sdk gen-all gen gen-helper gen-objs runtime-objs deps deps-windows app dist appimage appimages
+.PHONY: dmg all games gen-sdk gen-all gen gen-helper gen-objs runtime-objs deps deps-windows play app dist appimage appimages

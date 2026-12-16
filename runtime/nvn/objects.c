@@ -173,14 +173,29 @@ NVN(nvnQueueGetTotalCommandMemoryUsed) { RET(0); }
 NVN(nvnQueueGetTotalControlMemoryUsed) { RET(0); }
 NVN(nvnQueueGetTotalComputeMemoryUsed) { RET(0); }
 NVN(nvnQueueResetMemoryUsageCounts) { (void)c; }
+// (debug) LARECOMP_LOG_QUEUES=<from>-<to>: in those frames (presented), each queue's submits, fences, waits, flushes and
+// presents with the thread ("[queue]")
+uint64_t renderer_present_count(void);
+static bool qlog_on(void) {
+    static long from = -1, to;
+    if (from < 0) {
+        const char *e = getenv("LARECOMP_LOG_QUEUES");
+        from = 0, to = -1;
+        if (e) from = strtol(e, (char **)&e, 10), to = *e == '-' ? strtol(e + 1, NULL, 10) : from;
+    }
+    long f = (long)renderer_present_count();
+    return to >= from && f >= from && f <= to;
+}
+#define QLOG(fmt, ...) do { if (qlog_on()) LOG("[queue] frame %llu thread %p: " fmt "\n", (unsigned long long)renderer_present_count(), (void *)pthread_self(), __VA_ARGS__); } while (0)
 NVN(nvnQueueSubmitCommands) {
     int n = (int)A(1);
     const uint64_t *handles = AP(2);
+    QLOG("submit queue %llx, %d lists (first %llx)", (unsigned long long)A(0), n, n ? (unsigned long long)handles[0] : 0ull);
     for (int i = 0; i < n; i++) backend_execute(handles[i]);
 }
 void renderer_submit(void);
 bool renderer_batched(void);
-NVN(nvnQueueFlush) { (void)c; if (renderer_batched()) renderer_submit(); }
+NVN(nvnQueueFlush) { QLOG("flush queue %llx%s", (unsigned long long)A(0), ""); if (renderer_batched()) renderer_submit(); }
 NVN(nvnQueueFinish) { (void)c; if (renderer_batched()) renderer_submit(); renderer_sync(); }
 
 static NvnSync *sync_of(uint64_t guest) {
@@ -191,13 +206,14 @@ static NvnSync *sync_of(uint64_t guest) {
 uint64_t renderer_fence_seq(void);
 void renderer_wait_seq(uint64_t seq);
 NVN(nvnQueueFenceSync) {
+    QLOG("fence queue %llx sync %llx", (unsigned long long)A(0), (unsigned long long)A(1));
     if (renderer_batched()) renderer_submit();  // (what it fences goes to the GPU now: its wait can then come)
     NvnSync *s = sync_of(A(1));
     s->signaled = 1;
     s->seq = renderer_fence_seq();
 }
 void nvn_sync_set_seq(uint64_t guest, uint64_t seq) { NvnSync *s = sync_of(guest); s->signaled = 1; s->seq = seq; }
-NVN(nvnQueueWaitSync) { RET(1); }
+NVN(nvnQueueWaitSync) { QLOG("wait (GPU) queue %llx sync %llx", (unsigned long long)A(0), (unsigned long long)A(1)); RET(1); }
 
 // ================================================================== sync / event
 NVN(nvnSyncInitialize) { void *s = calloc(1, sizeof(NvnSync)); nvn_live_add(s); SET_HOST(A(0), s); RET(1); }
@@ -213,6 +229,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED (0), or TIMEOUT_EXP
     static int log_sync = -1;
     if (log_sync < 0) log_sync = getenv("LARECOMP_LOG_SYNC") != NULL;
     if (log_sync && n++ % 60 == 0) LOG("[nvn] SyncWait #%llu (lr %llx)\n", (unsigned long long)n, c->x[30]);
+    QLOG("cpu wait sync %llx timeout %llx", (unsigned long long)A(0), (unsigned long long)A(1));
     static int whole = -1;  // LARECOMP_SYNC_ALL=1: old behaviour, wait for all submitted work
     if (whole < 0) whole = getenv("LARECOMP_SYNC_ALL") ? 1 : 0;
     // A poll (no timeout: the game's NVNUtil::is_sync_complete, each frame for its frame fences and staging buffers)
@@ -801,12 +818,6 @@ static bool smp_has_locked(uintptr_t p, size_t *at) {
         if (smp_set[k] == p) { if (at) *at = k; return true; }
     return false;
 }
-static void smp_drop(uintptr_t p) {
-    pthread_mutex_lock(&smp_lock);
-    size_t k;
-    if (smp_has_locked(p, &k)) smp_set[k] = 1;
-    pthread_mutex_unlock(&smp_lock);
-}
 // A sampler's description, or a builder's made into one (in *tmp)
 static const NvnSamplerDesc *smp_or_builder(uint64_t guest, NvnSamplerDesc *tmp) {
     uintptr_t p = (uintptr_t)*(const uint64_t *)(uintptr_t)guest;
@@ -820,19 +831,56 @@ static const NvnSamplerDesc *smp_or_builder(uint64_t guest, NvnSamplerDesc *tmp)
     return tmp;
 }
 
+// A sampler's description, one for each distinct one and never freed: a sampler object only points to it. On the Switch
+// an NVNsampler is plain data, and Pikmin 3 Deluxe copies them: two of its sampler objects were seen pointing to one
+// description. With each object owning a description freed at its finalize, a copy whose original was finalized pointed
+// to freed memory that the next sampler made (on any of the game's three threads) was given - and was registered with
+// that one's settings.
+// The depth of field's blurred picture then came with the circle of confusion's sampler (no mipmaps) on a frame now
+// and then: the near and far blur went off for that frame (Distant Tundra, about one frame in ten; more at 5120x2160).
+// Pikmin 3 Deluxe has a few hundred distinct samplers.
+#define SAMPLER_DESC_BYTES offsetof(NvnSamplerDesc, backend)
+static pthread_mutex_t smp_intern_lock = PTHREAD_MUTEX_INITIALIZER;
+static NvnSamplerDesc **smp_intern_tab;
+static size_t smp_intern_cap, smp_intern_n;
+static uint64_t smp_desc_hash(const NvnSamplerDesc *d) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < SAMPLER_DESC_BYTES; i++) h = (h ^ ((const uint8_t *)d)[i]) * 0x100000001B3ull;
+    return h;
+}
+static NvnSamplerDesc *smp_intern(const NvnSamplerDesc *d) {
+    pthread_mutex_lock(&smp_intern_lock);
+    if ((smp_intern_n + 1) * 2 > smp_intern_cap) {
+        size_t cap = smp_intern_cap ? smp_intern_cap * 2 : 256;
+        NvnSamplerDesc **t = calloc(cap, sizeof *t);
+        for (size_t i = 0; i < smp_intern_cap; i++)
+            if (smp_intern_tab[i]) {
+                size_t k = smp_desc_hash(smp_intern_tab[i]) & (cap - 1);
+                while (t[k]) k = (k + 1) & (cap - 1);
+                t[k] = smp_intern_tab[i];
+            }
+        free(smp_intern_tab), smp_intern_tab = t, smp_intern_cap = cap;
+    }
+    size_t k = smp_desc_hash(d) & (smp_intern_cap - 1);
+    while (smp_intern_tab[k] && memcmp(smp_intern_tab[k], d, SAMPLER_DESC_BYTES)) k = (k + 1) & (smp_intern_cap - 1);
+    NvnSamplerDesc *r = smp_intern_tab[k];
+    bool made = !r;
+    if (made) {
+        r = calloc(1, sizeof *r);  // (zeroed: nvnSamplerCompare compares the description byte for byte)
+        memcpy(r, d, SAMPLER_DESC_BYTES);
+        smp_intern_tab[k] = r, smp_intern_n++;
+    }
+    pthread_mutex_unlock(&smp_intern_lock);
+    if (made) smp_put((uintptr_t)r);  // (live for good: nvnSamplerCompare tells samplers from builders by it)
+    return r;
+}
 NVN(nvnSamplerInitialize) {
-    NvnSamplerDesc *d = calloc(1, sizeof *d);  // (zeroed: nvnSamplerCompare compares the description byte for byte)
-    sampler_desc((const SamplerBuilder *)AP(1), d);
-    SET_HOST(A(0), d);
-    smp_put((uintptr_t)d);
+    NvnSamplerDesc d;
+    sampler_desc((const SamplerBuilder *)AP(1), &d);
+    SET_HOST(A(0), smp_intern(&d));
     RET(1);
 }
-NVN(nvnSamplerFinalize) {
-    NvnSamplerDesc *d = HOST(NvnSamplerDesc, A(0));
-    if (d) smp_drop((uintptr_t)d);
-    free(d);
-    SET_HOST(A(0), 0);
-}
+NVN(nvnSamplerFinalize) { SET_HOST(A(0), 0); }  // (the description stays: copies of the object may point to it)
 NVN(nvnSamplerSetDebugLabel) { (void)c; }
 #define SMP HOST(NvnSamplerDesc, A(0))
 NVN(nvnSamplerGetMinMagFilter) { *(uint32_t *)AP(1) = SMP->min_filter; *(uint32_t *)AP(2) = SMP->mag_filter; }
@@ -845,8 +893,6 @@ NVN(nvnSamplerGetBorderColori) { memcpy(AP(1), SMP->border, 16); }
 NVN(nvnSamplerGetBorderColorui) { memcpy(AP(1), SMP->border, 16); }
 NVN(nvnSamplerGetMaxAnisotropy) { RETF(SMP->max_aniso); }
 NVN(nvnSamplerGetReductionFilter) { RET(SMP->reduction); }
-// The descriptions only: the renderer's own pointer after them differs between equal samplers
-#define SAMPLER_DESC_BYTES offsetof(NvnSamplerDesc, backend)
 NVN(nvnSamplerCompare) {
     NvnSamplerDesc ta, tb;
     const NvnSamplerDesc *a = smp_or_builder(A(0), &ta), *b = smp_or_builder(A(1), &tb);
@@ -921,11 +967,15 @@ NVN(nvnSamplerPoolGetSize) { RET(G(uint32_t, A(0), 24)); }
 NVN(nvnSamplerPoolRegisterSampler) {
     NvnDescPool *d = HOST(NvnDescPool, A(0));
     int id = (int)A(1);
-    if (id >= 0 && id < d->count) ((NvnSamplerDesc *)d->entries)[id] = *HOST(NvnSamplerDesc, A(2));
+    const NvnSamplerDesc *sd = HOST(NvnSamplerDesc, A(2));
+    QLOG("register sampler pool %llx id %d (from a sampler object %llx: filter %u/%u lod %.2f..%.2f)", (unsigned long long)A(0), id,
+         (unsigned long long)A(2), sd ? sd->min_filter : 0, sd ? sd->mag_filter : 0, sd ? sd->lod_min : 0.0, sd ? sd->lod_max : 0.0);
+    if (id >= 0 && id < d->count && sd) ((NvnSamplerDesc *)d->entries)[id] = *sd;
 }
 NVN(nvnSamplerPoolRegisterSamplerBuilder) {
     NvnDescPool *d = HOST(NvnDescPool, A(0));
     int id = (int)A(1);
+    QLOG("register sampler pool %llx id %d (from a builder)", (unsigned long long)A(0), id);
     if (id >= 0 && id < d->count) sampler_desc((const SamplerBuilder *)AP(2), &((NvnSamplerDesc *)d->entries)[id]);
 }
 
@@ -1078,6 +1128,7 @@ NVN(nvnQueueAcquireTexture) {
 NVN(nvnQueuePresentTexture) {
     NvnWindow *w = HOST(NvnWindow, A(1));
     int i = (int)A(2);
+    QLOG("present queue %llx texture %d", (unsigned long long)A(0), i);
     extern void game_pace_present(int interval);  // runtime/hle/game.c: the frame's vsync deadline
     static int force = -1;  // (test) LARECOMP_PRESENT_INTERVAL=<n>: the pacing as if the game had asked for n
     if (force < 0) force = getenv("LARECOMP_PRESENT_INTERVAL") ? atoi(getenv("LARECOMP_PRESENT_INTERVAL")) : 0;

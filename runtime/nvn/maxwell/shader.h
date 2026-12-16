@@ -54,7 +54,10 @@ typedef struct {
                             // GLSL): ultrawide edge stretch - clip x divided by rscale[0].x, vertices at the left /
                             // right edge (|x / w| > 0.995) put on the window's edge instead (Vulkan exec.c: UI boxed
                             // into the 16:9 middle). (In the padding after flip_y: keys without it hash as before -
-                            // shader caches stay valid.)
+                            // shader caches stay valid.) Bits 3-5 (fragment): NVN's alpha test (nvnColorStateSetAlphaTest,
+                            // 1 never .. 7 greater-or-equal; 0 none / always) - target 0's alpha against rscale[65].y (the
+                            // command buffer's alpha ref), the fragment discarded where it fails, as Maxwell's fixed
+                            // function does. (Keys without it hash as before.)
     uint8_t gs_follows;     // vertex, GLSL: a geometry shader takes the outputs (it does the clip space epilogue)
     uint32_t vs_out_mask;   // fragment: varyings the vertex shader provides (geometry: its inputs; fragment after a
                             // geometry shader: the geometry shader's outputs)
